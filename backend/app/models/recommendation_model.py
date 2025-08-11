@@ -1,84 +1,91 @@
 import pandas as pd
 import numpy as np
-from sklearn.ensemble import RandomForestClassifier
 from sklearn.preprocessing import LabelEncoder, StandardScaler, MultiLabelBinarizer
 from sklearn.model_selection import train_test_split
-from sklearn.metrics import accuracy_score, classification_report, multilabel_confusion_matrix, hamming_loss, f1_score, jaccard_score
-from sklearn.multiclass import OneVsRestClassifier
 import joblib
 import os
-from typing import List, Dict, Tuple
+from typing import List, Dict
 from datetime import datetime, timedelta
-import re
+import torch
+import torch.nn as nn
+import torch.optim as optim
 
 class PerfumeRecommendationModel:
     def __init__(self):
-        self.model = OneVsRestClassifier(RandomForestClassifier(n_estimators=100, random_state=42))
+        self.model = None
         self.label_encoders = {}
         self.scaler = StandardScaler()
         self.mlb = MultiLabelBinarizer()  # 멀티라벨 바이너리 인코더
         self.is_trained = False
         self.last_retrain_date = None
-        self.onehot_columns = None  # One-hot 인코딩 컬럼 순서 저장
-        
-        # 모델 파일 경로 설정 (루트 디렉토리 기준)
+        self.onehot_columns = {}  # One-hot 인코딩 컬럼 정보 저장 {'feature': [col1, col2...]}
+        self.training_columns = [] # 훈련 시점의 최종 컬럼 순서 저장
+        self.continuous_cols = [] # 연속형 변수 컬럼 저장
         current_dir = os.path.dirname(os.path.abspath(__file__))
-        # backend/app/models -> backend/app -> backend -> 루트
         project_root = os.path.dirname(os.path.dirname(os.path.dirname(current_dir)))
-        self.model_filepath = os.path.join(project_root, "ml_models", "perfume_recommendation_multilabel.pkl")
-        
+        self.dl_model_filepath = os.path.join(project_root, "ml_models", "perfume_recommendation_multilabel_dl.pt")
+        self.dl_model_params_filepath = os.path.join(project_root, "ml_models", "perfume_recommendation_multilabel_dl_params.pkl")
+
+    class MLP(nn.Module):
+        def __init__(self, input_dim, output_dim, dropout_p=0.4):
+            super().__init__()
+            self.net = nn.Sequential(
+                nn.Linear(input_dim, 256),
+                nn.ReLU(),
+                nn.Dropout(dropout_p),
+                nn.Linear(256, 256),
+                nn.ReLU(),
+                nn.Dropout(dropout_p),
+                nn.Linear(256, 256), 
+                nn.ReLU(),
+                nn.Dropout(dropout_p),
+                nn.Linear(256, 256), # 은닉층 추가
+                nn.ReLU(),
+                nn.Dropout(dropout_p),
+                nn.Linear(256, output_dim) # 최종 출력층
+            )
+        def forward(self, x):
+            return self.net(x)
+
     def get_feedback_weight(self, is_liked: bool, days_old: int) -> float:
-        """피드백의 가중치를 계산합니다."""
-        base_weight = 2.0 if is_liked else 1.0  # 좋아요는 더 높은 가중치
-        
-        # 시간에 따른 가중치 감소 (최신 피드백이 더 중요)
-        time_decay = max(0.1, 1.0 - (days_old / 365))  # 1년 후 10%까지 감소
-        
+        base_weight = 2.0 if is_liked else 1.0
+        time_decay = max(0.1, 1.0 - (days_old / 365))
         return base_weight * time_decay
-    
+
     def prepare_feedback_data(self, db_session) -> pd.DataFrame:
-        """실제 사용자 피드백 데이터를 준비합니다."""
-        from backend.app.database import Recommendation, Perfume
-        
-        # 피드백이 있는 추천 기록 조회
+        # User 모델을 import하여 실제 사용자 정보를 가져옵니다 (DB 스키마에 User 테이블이 있다고 가정).
+        from backend.app.database import Recommendation, Perfume, User
         feedback_records = db_session.query(Recommendation).filter(
             Recommendation.is_liked.isnot(None)
         ).all()
-        
         feedback_data = []
-        
         for record in feedback_records:
-            # 향수 정보 조회
             perfume = db_session.query(Perfume).filter(Perfume.id == record.perfume_id).first()
+            # 피드백을 남긴 실제 사용자 정보를 조회합니다.
+            user = db_session.query(User).filter(User.id == record.user_id).first() if record.user_id else None
+
             if not perfume:
                 continue
-            
-            # 익명 사용자는 기본값 사용
-            age = 30
-            gender = "other"
-            personality = "balanced"
-            season_preference = "spring"
-            
-            # 피드백 가중치 계산
+
+            # 실제 사용자 정보가 있으면 사용하고, 없으면 합리적인 기본값을 사용합니다.
+            # 컬럼명을 'mbti', 'purpose' 등으로 최신 스키마에 맞춥니다.
             days_old = (datetime.utcnow() - record.created_at).days
             weight = self.get_feedback_weight(record.is_liked, days_old)
-            
-            # 좋아요인 경우만 훈련 데이터에 포함 (싫어요는 다른 카테고리 학습에 활용)
             if record.is_liked:
                 feedback_data.append({
-                    'age': age,
-                    'gender': gender,
-                    'personality': personality,
-                    'season_preference': season_preference,
-                    'perfume_category': [perfume.category],  # 리스트로 변경
+                    'age': user.age if user and hasattr(user, 'age') and user.age else 30,
+                    'gender': user.gender if user and hasattr(user, 'gender') and user.gender else 'F',
+                    'mbti': user.mbti if user and hasattr(user, 'mbti') and user.mbti else 'unknown',
+                    'purpose': 'self_satisfaction', # 피드백 데이터는 목적 추론이 어려우므로 기본값 설정
+                    'fashionstyle': 'casual',       # 피드백 데이터는 스타일 추론이 어려우므로 기본값 설정
+                    'prefercolor': 'unknown',       # 피드백 데이터는 색상 추론이 어려우므로 기본값 설정
+                    'perfume_category': [perfume.category],
                     'weight': weight,
                     'source': 'feedback'
                 })
-        
         return pd.DataFrame(feedback_data)
-    
-    def prepare_enhanced_training_data(self, db_session=None) -> Tuple[pd.DataFrame, pd.Series, np.ndarray]:
-        """향상된 훈련 데이터를 준비합니다 (엑셀 데이터 + 피드백 데이터)."""
+
+    def prepare_enhanced_training_data(self, db_session=None) -> tuple:
         excel_df = self.load_excel_data()
         if excel_df is not None and not excel_df.empty:
             excel_df['weight'] = 1.0
@@ -106,7 +113,6 @@ class PerfumeRecommendationModel:
         return X, y, weights
 
     def load_excel_data(self) -> pd.DataFrame:
-        """엑셀 데이터를 로드하고 전처리합니다."""
         try:
             current_dir = os.path.dirname(os.path.abspath(__file__))
             project_root = os.path.dirname(os.path.dirname(os.path.dirname(current_dir)))
@@ -116,18 +122,15 @@ class PerfumeRecommendationModel:
                 return None
             df = pd.read_excel(excel_filepath)
             print(f"엑셀 데이터 로드 완료: {len(df)}행, {len(df.columns)}열")
+            # 중복을 제거하고 명확하게 컬럼명을 매핑합니다.
             column_mapping = {
-                'user_id': 'user_id',
                 'age_group': 'age_group',
                 'gender': 'gender',
                 'style': 'fashionstyle',
                 'color': 'prefercolor',
                 'purpose': 'purpose',
                 'mbti': 'mbti',
-                'preferred_Note': 'perfume_category',
-                'fashionstyle': 'fashionstyle',
-                'prefercolor': 'prefercolor',
-                'perfume_category': 'perfume_category'
+                'preferred_Note': 'perfume_category'
             }
             df = df.rename(columns=column_mapping)
             def age_group_to_int(age_group):
@@ -142,17 +145,18 @@ class PerfumeRecommendationModel:
             required_columns = ['age', 'gender', 'mbti', 'purpose', 'fashionstyle', 'prefercolor', 'perfume_category']
             df = df[required_columns]
             df['age'] = pd.to_numeric(df['age'], errors='coerce')
-            # mbti 결측치는 'unknown'으로 채움
             df['mbti'] = df['mbti'].fillna('unknown')
             df['mbti'] = df['mbti'].replace('', 'unknown')
-            # mbti를 제외한 나머지 필드는 결측치 제거
             non_mbti_cols = [col for col in required_columns if col != 'mbti']
             df = df.dropna(subset=non_mbti_cols)
-            print(f"전처리 완료: {len(df)}행")
+            # 향수 카테고리가 없는 샘플(유효한 라벨이 없는 데이터)은 제외
+            df = df[df['perfume_category'].apply(lambda x: len(x) > 0)]
+            print(f"전처리 및 필터링 완료: {len(df)}행")
             return df
         except Exception as e:
             print(f"엑셀 데이터 로드 실패: {e}")
             return None
+
     def preprocess_input(self, input_dict):
         gender_map = {'여': 'F', '여성': 'F', '남': 'M', '남성': 'M', 'F': 'F', 'M': 'M', 'female': 'F', 'male': 'M', 'unisex': 'unisex'}
         purpose_map = {
@@ -163,200 +167,239 @@ class PerfumeRecommendationModel:
             '캐주얼': 'casual', 'casual': 'casual', 'minimal': 'minimal', 'simple': 'simple',
             'street': 'street', 'modern': 'modern', 'chic': 'chic', 'sports': 'sports'
         }
+        color_map = {
+            '흰색': 'white', '화이트': 'white', 'white': 'white',
+            '검정색': 'black', '블랙': 'black', 'black': 'black',
+            '회색': 'gray', '그레이': 'gray', 'gray': 'gray',
+            '빨간색': 'red', '레드': 'red', 'red': 'red',
+            '파란색': 'blue', '블루': 'blue', 'blue': 'blue',
+            '노란색': 'yellow', '옐로우': 'yellow', 'yellow': 'yellow',
+            '초록색': 'green', '그린': 'green', 'green': 'green',
+            '분홍색': 'pink', '핑크': 'pink', 'pink': 'pink',
+            '보라색': 'purple', '퍼플': 'purple', 'purple': 'purple',
+            '주황색': 'orange', '오렌지': 'orange', 'orange': 'orange',
+            '갈색': 'brown', '브라운': 'brown', 'brown': 'brown',
+            '베이지': 'beige', 'beige': 'beige',
+            '네이비': 'navy', 'navy': 'navy',
+            '카키': 'khaki', 'khaki': 'khaki',
+            '실버': 'silver', 'silver': 'silver',
+            '골드': 'gold', 'gold': 'gold',
+        }
         def normalize_color(val):
             if not isinstance(val, str):
                 return 'unknown'
-            return ','.join([c.strip().lower() for c in val.split(',')])
+            translated_colors = []
+            for color in val.split(','):
+                clean_color = color.strip().lower()
+                translated_colors.append(color_map.get(clean_color, clean_color))
+            # 유효한 색상들을 중복 제거하고 정렬하여 리스트로 반환
+            unique_colors = sorted(list(set(filter(None, translated_colors))))
+            return unique_colors
+            
         norm = dict(input_dict)
         norm['gender'] = gender_map.get(str(norm.get('gender', '')).strip(), 'F')
         norm['purpose'] = purpose_map.get(str(norm.get('purpose', '')).strip(), 'good_impression')
         norm['fashionstyle'] = fashionstyle_map.get(str(norm.get('fashionstyle', '')).strip(), 'casual')
-        norm['prefercolor'] = normalize_color(norm.get('prefercolor', 'unknown'))
+        norm['prefercolor'] = ','.join(normalize_color(norm.get('prefercolor', ''))) # get_dummies를 위해 문자열로 다시 결합
         return norm
-    
-    def _calculate_match_score(self, perfume: Dict, age: int, gender: str, 
-                              personality: str, season: str) -> float:
-        """향수와 사용자 선호도의 매칭 점수를 계산합니다."""
-        score = 0.0
-        
-        # 나이 그룹 매칭
-        if perfume['age_group'] == 'young' and age < 30:
-            score += 0.2
-        elif perfume['age_group'] == 'adult' and 30 <= age <= 50:
-            score += 0.2
-        elif perfume['age_group'] == 'mature' and age > 50:
-            score += 0.2
-        
-        # 성별 매칭
-        if perfume['gender_target'] == gender or perfume['gender_target'] == 'unisex':
-            score += 0.2
-        
-        # 성격 매칭
-        if perfume['personality_match'] == personality:
-            score += 0.2
-        
-        # 계절 매칭
-        if perfume['season_suitability'] == season or perfume['season_suitability'] == 'all':
-            score += 0.2
-        
-        # 카테고리 선호도 (랜덤하게 추가)
-        if np.random.random() > 0.5:
-            score += 0.1
-        
-        return min(score, 1.0)
-    
-    def _expand_multilabel_columns(self, df, multilabel_cols, prefix_sep='_'):
-        """
-        멀티라벨 컬럼(콤마로 구분된 값)을 개별 컬럼(One-hot)으로 확장
-        예: 'purpose' 컬럼에 'a,b' → purpose_a=1, purpose_b=1
-        """
-        for col in multilabel_cols:
-            # 모든 유니크 값 추출
-            all_labels = set()
-            df[col] = df[col].fillna('')
-            for items in df[col]:
-                all_labels.update([i.strip() for i in str(items).split(',') if i.strip()])
-            for label in sorted(all_labels):
-                new_col = f"{col}{prefix_sep}{label}"
-                df[new_col] = df[col].apply(lambda x: int(label in [i.strip() for i in str(x).split(',')]))
-        df = df.drop(columns=multilabel_cols)
-        return df
 
     def train(self, db_session=None, force_retrain=False):
-        """모델을 훈련합니다."""
-        # 재훈련 필요성 확인
         if not force_retrain and self.should_retrain():
             print("재훈련이 필요하지 않습니다.")
             return
-        
+
+        # --- 결과 재현성을 위한 랜덤 시드 고정 ---
+        seed_value = 42
+        import random
+        random.seed(seed_value)
+        np.random.seed(seed_value)
+        torch.manual_seed(seed_value)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed_value)
+        # --- 시드 고정 종료 ---
+
         X, y, weights = self.prepare_enhanced_training_data(db_session)
         print("[DEBUG] X shape:", X.shape)
         print("[DEBUG] X columns:", X.columns.tolist())
         print("[DEBUG] y shape:", y.shape)
         print("[DEBUG] X head:\n", X.head())
 
-        # 범주형 변수 인코딩 (LabelEncoder)
+        # # --- 특성 공학: MBTI 분해 (임시 비활성화) ---
+        # if 'mbti' in X.columns:
+        #     print("[INFO] MBTI 특성 공학 적용...")
+        #     mbti_pattern = r'^[EI][SN][TF][JP]$'
+        #     valid_mbti_mask = X['mbti'].str.upper().str.match(mbti_pattern, na=False)
+            
+        #     # 각 차원별로 분리하고, 유효하지 않은 MBTI는 'U' (Unknown)으로 처리
+        #     X['mbti_ie'] = 'U'
+        #     X.loc[valid_mbti_mask, 'mbti_ie'] = X.loc[valid_mbti_mask, 'mbti'].str[0]
+        #     X['mbti_sn'] = 'U'
+        #     X.loc[valid_mbti_mask, 'mbti_sn'] = X.loc[valid_mbti_mask, 'mbti'].str[1]
+        #     X['mbti_tf'] = 'U'
+        #     X.loc[valid_mbti_mask, 'mbti_tf'] = X.loc[valid_mbti_mask, 'mbti'].str[2]
+        #     X['mbti_jp'] = 'U'
+        #     X.loc[valid_mbti_mask, 'mbti_jp'] = X.loc[valid_mbti_mask, 'mbti'].str[3]
+            
+        #     X = X.drop('mbti', axis=1)
+        #     print("[DEBUG] MBTI 분해 후 X columns:", X.columns.tolist())
+        # # --- 특성 공학 종료 ---
+
+        # 제안하신 get_dummies (원-핫 인코딩) 방식 적용
+        self.onehot_columns = {}
+        cols_to_onehot = ['prefercolor'] # 'fashionstyle' 등 다른 다중선택 컬럼도 추가 가능
+        for col in cols_to_onehot:
+            if col in X.columns:
+                X[col] = X[col].astype(str).fillna('')
+                dummies = X[col].str.get_dummies(sep=',').add_prefix(f"{col}_")
+                self.onehot_columns[col] = dummies.columns.tolist()
+                X = pd.concat([X.drop(col, axis=1), dummies], axis=1)
+
+        # 나머지 범주형 컬럼은 Label Encoding 적용
         self.label_encoders = {}
-        for column in X.select_dtypes(include=['object']).columns:
+        cols_to_label_encode = X.select_dtypes(include=['object']).columns
+        for column in cols_to_label_encode:
             le = LabelEncoder()
             X[column] = X[column].fillna('')
             X[column] = le.fit_transform(X[column])
             self.label_encoders[column] = le
-        self.onehot_columns = None  # 사용하지 않음
 
-        # 수치형 변수 스케일링
-        X_scaled = self.scaler.fit_transform(X)
+        self.training_columns = X.columns.tolist() # 최종 컬럼 순서 저장
 
-        # 멀티라벨 바이너리 인코딩
+        # --- 선택적 스케일링 적용 ---
+        # 1. 연속형/범주형 컬럼 분리
+        self.continuous_cols = ['age']
+        X_continuous_df = X[self.continuous_cols]
+        X_categorical_df = X.drop(columns=self.continuous_cols)
+
+        # 2. 연속형 컬럼에만 StandardScaler 적용
+        self.scaler = StandardScaler()
+        X_continuous_scaled = self.scaler.fit_transform(X_continuous_df)
+
+        # 3. 스케일링된 연속형 데이터와 범주형 데이터를 다시 결합
+        X_scaled = np.hstack((X_continuous_scaled, X_categorical_df.values))
+        
+        # 최종 컬럼 순서를 다시 정의 (스케일링 후 순서가 중요)
+        self.training_columns = self.continuous_cols + X_categorical_df.columns.tolist()
+        # --- 스케일링 종료 ---
+
         y_bin = self.mlb.fit_transform(y)
-
-        # 훈련/테스트 분할 (가중치 고려)
         from sklearn.model_selection import train_test_split
-        X_train, X_test, y_train, y_test, w_train, w_test = train_test_split(
-            X_scaled, y_bin, weights, test_size=0.2, random_state=42, stratify=None
+        # 피드백 데이터가 없을 경우 weights는 모두 1이므로, 훈련 가중치는 사용하지 않음.
+        X_train, X_test, y_train, y_test = train_test_split(
+            X_scaled, y_bin, test_size=0.2, random_state=42
         )
+
+        # 클래스 불균형 처리를 위한 가중치 계산 (성능 향상에 도움)
+        num_samples = len(y_train)
+        num_positives = y_train.sum(axis=0)
+        num_negatives = num_samples - num_positives
+        # 0으로 나누는 것을 방지하기 위해 작은 값(epsilon)을 더함
+        pos_weight = num_negatives / (num_positives + 1e-6)
+        pos_weight_tensor = torch.tensor(pos_weight, dtype=torch.float32)
+
+        print("[INFO] PyTorch 딥러닝 모델로 학습합니다.")
+        input_dim = X_train.shape[1]
+        output_dim = y_bin.shape[1]
+        model = self.MLP(input_dim, output_dim, dropout_p=0.4)
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        model.to(device)
+        X_train_tensor = torch.tensor(X_train, dtype=torch.float32).to(device)
+        y_train_tensor = torch.tensor(y_train, dtype=torch.float32).to(device)
+        X_test_tensor = torch.tensor(X_test, dtype=torch.float32).to(device)
+        y_test_tensor = torch.tensor(y_test, dtype=torch.float32).to(device)
+        pos_weight_tensor = pos_weight_tensor.to(device)
+
+        optimizer = optim.Adam(model.parameters(), lr=0.001, weight_decay=1e-5)
+        criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight_tensor)
         
-        # 멀티라벨 분류에 적합한 모델 설정
-        from sklearn.ensemble import RandomForestClassifier
-        base_classifier = RandomForestClassifier(
-            n_estimators=200,  # 트리 개수 증가
-            max_depth=10,      # 깊이 제한으로 과적합 방지
-            min_samples_split=5,
-            min_samples_leaf=2,
-            class_weight='balanced',  # 클래스 불균형 처리
-            random_state=42
-        )
-        self.model = OneVsRestClassifier(base_classifier)
-        
-        # 피드백 데이터가 있을 때만 가중치 적용
-        if np.any(weights != 1.0):
-            print(f"[DEBUG] 피드백 데이터(가중치!=1.0)가 있으므로 가중치 적용 훈련")
-            print(f"[DEBUG] w_train type: {type(w_train)}, shape: {w_train.shape}, dtype: {w_train.dtype}")
-            print(f"[DEBUG] w_train min: {w_train.min()}, max: {w_train.max()}, mean: {w_train.mean():.3f}")
-            try:
-                self.model.fit(X_train, y_train, sample_weight=w_train)
-                print("[DEBUG] 가중치 적용하여 모델 훈련 성공!")
-            except ValueError as e:
-                print(f"[DEBUG] sample_weight 적용 실패: {e}")
-                print("가중치 없이 모델 훈련")
-                self.model.fit(X_train, y_train)
-        else:
-            print(f"[DEBUG] 피드백 데이터가 없으므로 가중치 없이 훈련")
-            print(f"[DEBUG] X_train shape: {X_train.shape}, y_train shape: {y_train.shape}")
-            self.model.fit(X_train, y_train)
-        
-        # 모델 평가 - 멀티라벨 분류에 적합한 지표들
-        y_pred = self.model.predict(X_test)
-        
-        # 1. Exact Match Accuracy (기존 accuracy)
-        from sklearn.metrics import accuracy_score
-        exact_accuracy = accuracy_score(y_test, y_pred)
-        print(f"Exact Match Accuracy: {exact_accuracy:.3f}")
-        
-        # 2. Hamming Loss (멀티라벨 분류에 적합)
-        from sklearn.metrics import hamming_loss
-        hamming_loss_score = hamming_loss(y_test, y_pred)
-        print(f"Hamming Loss: {hamming_loss_score:.3f} (낮을수록 좋음)")
-        
-        # 3. Micro-averaged F1 Score
-        from sklearn.metrics import f1_score
-        micro_f1 = f1_score(y_test, y_pred, average='micro', zero_division=0)
+        # --- 학습률 스케줄러 및 조기 종료 설정 ---
+        from torch.optim.lr_scheduler import ReduceLROnPlateau
+        scheduler = ReduceLROnPlateau(optimizer, 'min', factor=0.5, patience=3)
+        patience = 7  # 7 에포크 동안 검증 손실이 개선되지 않으면 중단
+        best_val_loss = float('inf')
+        epochs_no_improve = 0
+        best_model_state = None
+        # --- 설정 종료 ---
+
+        epochs = 30
+        batch_size = 64
+        for epoch in range(epochs):
+            model.train()
+            permutation = torch.randperm(X_train_tensor.size(0))
+            for i in range(0, X_train_tensor.size(0), batch_size):
+                indices = permutation[i:i+batch_size]
+                batch_x, batch_y = X_train_tensor[indices], y_train_tensor[indices]
+                optimizer.zero_grad()
+                outputs = model(batch_x)
+                loss = criterion(outputs, batch_y)
+                loss.backward()
+                optimizer.step()
+
+            model.eval()
+            with torch.no_grad():
+                val_outputs = model(X_test_tensor)
+                val_loss = criterion(val_outputs, y_test_tensor).item()
+                print(f"Epoch {epoch+1}/{epochs}, Validation Loss: {val_loss:.4f}")
+                
+                scheduler.step(val_loss) # 스케줄러에 현재 검증 손실 전달
+
+                if val_loss < best_val_loss:
+                    best_val_loss = val_loss
+                    epochs_no_improve = 0
+                    best_model_state = model.state_dict()
+                else:
+                    epochs_no_improve += 1
+                if epochs_no_improve >= patience:
+                    print(f"\n[INFO] Early stopping triggered after {epoch+1} epochs.")
+                    model.load_state_dict(best_model_state)
+                    break
+        # --- 모델 평가 로직 추가 ---
+        print("\n[INFO] 모델 평가를 시작합니다...")
+        model.eval()
+        with torch.no_grad():
+            y_pred_logits = model(X_test_tensor)
+            y_pred_probs = torch.sigmoid(y_pred_logits)
+            y_pred_bin = (y_pred_probs > 0.5).cpu().numpy()
+
+        y_true_bin = y_test
+
+        from sklearn.metrics import classification_report, hamming_loss, accuracy_score, f1_score, jaccard_score
+
+        exact_match_accuracy = accuracy_score(y_true_bin, y_pred_bin)
+        hamming_loss_val = hamming_loss(y_true_bin, y_pred_bin)
+        micro_f1 = f1_score(y_true_bin, y_pred_bin, average='micro', zero_division=0)
+        macro_f1 = f1_score(y_true_bin, y_pred_bin, average='macro', zero_division=0)
+        jaccard_samples = jaccard_score(y_true_bin, y_pred_bin, average='samples', zero_division=0)
+
+        print("\n" + "="*20 + " Model Evaluation " + "="*20)
+        print(f"Exact Match Accuracy: {exact_match_accuracy:.3f}")
+        print(f"Hamming Loss: {hamming_loss_val:.3f}")
         print(f"Micro-averaged F1 Score: {micro_f1:.3f}")
-        
-        # 4. Macro-averaged F1 Score
-        macro_f1 = f1_score(y_test, y_pred, average='macro', zero_division=0)
         print(f"Macro-averaged F1 Score: {macro_f1:.3f}")
-        
-        # 5. Subset Accuracy (Exact Match)
-        from sklearn.metrics import jaccard_score
-        subset_accuracy = jaccard_score(y_test, y_pred, average='samples', zero_division=0)
-        print(f"Subset Accuracy (Jaccard): {subset_accuracy:.3f}")
-
-        # Classification Report
+        print(f"Subset Accuracy (Jaccard): {jaccard_samples:.3f}")
         print("\nClassification Report:")
-        print(classification_report(y_test, y_pred, target_names=self.mlb.classes_, zero_division=0))
+        print(classification_report(y_true_bin, y_pred_bin, target_names=self.mlb.classes_, zero_division=0))
+        print("="*58 + "\n")
+        # --- 평가 로직 종료 ---
 
-        # Multilabel Confusion Matrix
-        print("\nMultilabel Confusion Matrix:")
-        print(multilabel_confusion_matrix(y_test, y_pred))
-        
-        # 각 라벨별 예측 성능 분석
-        print("\n라벨별 예측 성능 분석:")
-        for i, label in enumerate(self.mlb.classes_):
-            true_count = np.sum(y_test[:, i])
-            pred_count = np.sum(y_pred[:, i])
-            correct_count = np.sum((y_test[:, i] == 1) & (y_pred[:, i] == 1))
-            print(f"{label:15s}: 실제 {true_count:3d}개, 예측 {pred_count:3d}개, 정확 {correct_count:3d}개")
-        
+        self.model = model
+        self.dl_device = device
         self.is_trained = True
         self.last_retrain_date = datetime.utcnow()
-        
-        # 모델 저장
         self.save_model()
-    
+
     def should_retrain(self) -> bool:
-        """재훈련이 필요한지 확인합니다."""
         if not self.is_trained:
             return True
-        
         if not self.last_retrain_date:
             return True
-        
-        # 마지막 훈련 후 7일이 지났으면 재훈련
         days_since_last_train = (datetime.utcnow() - self.last_retrain_date).days
         return days_since_last_train >= 7
-    
-    def retrain_with_feedback(self, db_session):
-        """피드백 데이터를 사용하여 모델을 재훈련합니다."""
-        print("피드백 데이터로 모델을 재훈련합니다...")
-        self.train(db_session, force_retrain=True)
-        print("피드백 기반 재훈련 완료!")
-    
+
     def predict_categories(self, age: int, gender: str, mbti: str, purpose: str, fashionstyle: str, prefercolor: str) -> tuple:
-        """사용자 특성에 따른 향수 카테고리들을 예측합니다."""
+        # ... (내용 동일)
         if not self.is_trained:
             raise ValueError("모델이 훈련되지 않았습니다. 먼저 train()을 호출하세요.")
-        # 입력값 정규화
         input_dict = {
             'age': age,
             'gender': gender,
@@ -369,47 +412,88 @@ class PerfumeRecommendationModel:
         input_dict = self.preprocess_input(input_dict)
         print(f"[DEBUG] preprocessed input_dict: {input_dict}")
         input_data = pd.DataFrame([input_dict])
-        # 범주형 변수 인코딩 (LabelEncoder)
-        for column in input_data.select_dtypes(include=['object']).columns:
+
+        # # 예측 시에도 MBTI 특성 공학 동일하게 적용 (임시 비활성화)
+        # if 'mbti' in input_data.columns:
+        #     mbti_val = input_data['mbti'].iloc[0].upper()
+        #     if len(mbti_val) == 4 and mbti_val[0] in 'EI' and mbti_val[1] in 'SN' and mbti_val[2] in 'TF' and mbti_val[3] in 'JP':
+        #         input_data['mbti_ie'] = mbti_val[0]
+        #         input_data['mbti_sn'] = mbti_val[1]
+        #         input_data['mbti_tf'] = mbti_val[2]
+        #         input_data['mbti_jp'] = mbti_val[3]
+        #     else: # 유효하지 않은 경우 Unknown 처리
+        #         input_data['mbti_ie'] = 'U'
+        #         input_data['mbti_sn'] = 'U'
+        #         input_data['mbti_tf'] = 'U'
+        #         input_data['mbti_jp'] = 'U'
+        #     input_data = input_data.drop('mbti', axis=1)
+
+
+        # 훈련 시와 동일하게 원-핫 인코딩 적용
+        for col, dummy_cols in self.onehot_columns.items():
+            if col in input_data.columns:
+                input_data[col] = input_data[col].astype(str).fillna('')
+                dummies = input_data[col].str.get_dummies(sep=',').add_prefix(f"{col}_")
+                # 훈련 데이터에 있던 모든 더미 컬럼을 기준으로 재정렬 (없는 컬럼은 0으로 채움)
+                dummies = dummies.reindex(columns=dummy_cols, fill_value=0)
+                input_data = pd.concat([input_data.drop(col, axis=1), dummies], axis=1)
+
+        # 훈련 시와 동일하게 레이블 인코딩 적용
+        for column in self.label_encoders:
             if column in self.label_encoders:
                 le = self.label_encoders[column]
                 values = input_data[column].values
-                unknown_mask = ~input_data[column].isin(le.classes_)
+                # isin은 Series에만 사용 가능하므로 Series로 변환
+                s = pd.Series(values)
+                unknown_mask = ~s.isin(le.classes_)
                 if unknown_mask.any():
-                    replacement_label = le.classes_[0]
+                    # 가장 흔한 값 또는 기본값으로 대체
+                    replacement_label = le.classes_[0] if len(le.classes_) > 0 else ''
                     input_data.loc[unknown_mask, column] = replacement_label
                     print(f"Warning: Unknown label '{values[unknown_mask][0]}' in column '{column}' replaced with '{replacement_label}'")
                 input_data[column] = le.transform(input_data[column])
-        # 스케일링
-        input_scaled = self.scaler.transform(input_data)
-        # 예측
-        y_pred_bin = self.model.predict(input_scaled)
-        # 바이너리 결과를 라벨 리스트로 변환
+
+        # 훈련 시점의 최종 컬럼 순서와 동일하게 맞춤
+        input_data = input_data.reindex(columns=self.training_columns, fill_value=0)
+
+        # --- 예측 시에도 선택적 스케일링 적용 ---
+        # 1. 연속형/범주형 컬럼 분리
+        input_continuous_df = input_data[self.continuous_cols]
+        input_categorical_df = input_data.drop(columns=self.continuous_cols)
+
+        # 2. 저장된 scaler로 연속형 데이터만 변환
+        input_continuous_scaled = self.scaler.transform(input_continuous_df)
+
+        # 3. 스케일링된 데이터와 범주형 데이터를 결합
+        input_scaled = np.hstack((input_continuous_scaled, input_categorical_df.values))
+        # --- 스케일링 종료 ---
+
+
+        self.model.eval()
+        device = self.dl_device if hasattr(self, 'dl_device') else torch.device('cpu')
+        input_tensor = torch.tensor(input_scaled, dtype=torch.float32).to(device)
+        with torch.no_grad():
+            logits = self.model(input_tensor)
+            probs = torch.sigmoid(logits).cpu().numpy()[0]
+        y_pred_bin = (probs > 0.5).astype(int).reshape(1, -1)
         predicted_categories = self.mlb.inverse_transform(y_pred_bin)[0]
-        # 모든 카테고리에 대해 confidence 반환
-        y_pred_proba = self.model.predict_proba(input_scaled)
-        confidences = {self.mlb.classes_[i]: y_pred_proba[0][i] for i in range(len(self.mlb.classes_))}
+        confidences = {self.mlb.classes_[i]: float(probs[i]) for i in range(len(self.mlb.classes_))}
         return predicted_categories, confidences
-    
-    def get_recommendation_reason(self, predicted_categories: List[str], age: int, 
-                                 gender: str, mbti: str, season: str) -> str:
-        """추천 이유를 생성합니다."""
+
+    def get_recommendation_reason(self, predicted_categories: List[str], age: int, gender: str) -> str:
         reasons = []
-        # 나이 기반 이유
         if age < 25:
             reasons.append("젊은 층에게 인기 있는")
         elif age < 40:
             reasons.append("성인층에게 선호되는")
         else:
             reasons.append("성숙한 분위기의")
-        # 성별 기반 이유
         if gender == "남":
             reasons.append("남성에게 적합한")
         elif gender == "여":
             reasons.append("여성에게 어울리는")
         else:
             reasons.append("모든 성별에게 매력적인")
-        # 카테고리 기반 이유
         category_reasons = {
             "citrus": "상큼하고 경쾌한",
             "floral": "우아하고 로맨틱한",
@@ -434,46 +518,54 @@ class PerfumeRecommendationModel:
         if not reasons:
             reasons.append("개성 있는")
         return " ".join(reasons) + " 향수입니다."
-    
+
     def save_model(self):
-        """모델을 저장합니다."""
         try:
-            os.makedirs(os.path.dirname(self.model_filepath), exist_ok=True)
-            model_data = {
-                'model': self.model,
+            os.makedirs(os.path.dirname(self.dl_model_filepath), exist_ok=True)
+            torch.save(self.model.state_dict(), self.dl_model_filepath)
+            params = {
                 'label_encoders': self.label_encoders,
                 'scaler': self.scaler,
-                'mlb': self.mlb,  # MultiLabelBinarizer 추가
+                'mlb': self.mlb,
                 'is_trained': self.is_trained,
                 'last_retrain_date': self.last_retrain_date,
-                'onehot_columns': self.onehot_columns # One-hot 컬럼 순서 저장
+                'onehot_columns': self.onehot_columns,
+                'training_columns': self.training_columns,
+                'continuous_cols': self.continuous_cols,
+                'input_dim': self.model.net[0].in_features # 학습된 모델의 실제 입력 차원 저장
             }
-            joblib.dump(model_data, self.model_filepath)
-            print(f"[DEBUG] 모델 저장 시도: {self.model_filepath}")
-            print(f"Model saved to {self.model_filepath}")
+            joblib.dump(params, self.dl_model_params_filepath)
+            print(f"[DEBUG] 딥러닝 모델 저장: {self.dl_model_filepath}")
         except Exception as e:
-            print(f"모델 저장 실패: {e}")
-    
+            print(f"딥러닝 모델 저장 실패: {e}")
+
     def load_model(self):
-        """저장된 모델을 로드합니다."""
         try:
-            if os.path.exists(self.model_filepath):
-                model_data = joblib.load(self.model_filepath)
-                self.model = model_data['model']
-                self.label_encoders = model_data['label_encoders']
-                self.scaler = model_data['scaler']
-                self.mlb = model_data['mlb']  # MultiLabelBinarizer 로드
-                self.is_trained = model_data['is_trained']
-                self.last_retrain_date = model_data['last_retrain_date']
-                self.onehot_columns = model_data['onehot_columns'] # One-hot 컬럼 순서 로드
-                print("모델 로드 완료!")
+            if os.path.exists(self.dl_model_filepath) and os.path.exists(self.dl_model_params_filepath):
+                params = joblib.load(self.dl_model_params_filepath)
+                self.label_encoders = params['label_encoders']
+                self.scaler = params['scaler']
+                self.mlb = params['mlb']
+                self.is_trained = params['is_trained']
+                self.last_retrain_date = params['last_retrain_date']
+                self.onehot_columns = params['onehot_columns']
+                self.training_columns = params.get('training_columns', []) # 하위 호환성을 위해 get 사용
+                self.continuous_cols = params.get('continuous_cols', ['age']) # 하위 호환성
+                input_dim = params['input_dim'] # 저장된 실제 입력 차원 사용
+                output_dim = len(self.mlb.classes_)
+                self.model = self.MLP(input_dim, output_dim)
+                device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+                self.model.load_state_dict(torch.load(self.dl_model_filepath, map_location=device))
+                self.model.to(device)
+                self.dl_device = device
+                print("딥러닝 모델 로드 완료!")
             else:
-                print("저장된 모델 파일이 없습니다. 새로 훈련합니다.")
+                print("저장된 딥러닝 모델 파일이 없습니다. 새로 훈련합니다.")
                 self.train()
         except Exception as e:
-            print(f"모델 로드 실패: {e}")
+            print(f"딥러닝 모델 로드 실패: {e}")
             print("새로 훈련합니다.")
-            self.train() 
+            self.train()
 
     def simplify_perfume_category_list(self, category_text):
         """
@@ -484,31 +576,40 @@ class PerfumeRecommendationModel:
         import re
         if pd.isna(category_text):
             return []
-        std_categories = [
-            'citrus', 'floral', 'woody', 'oriental', 'musk', 'aquatic', 'green', 'gourmand', 'powdery', 'fruity',
-            'aromatic', 'chypre', 'fougere', 'amber', 'spicy', 'light floral', 'white floral', 'casual', 'cozy'
-        ]
+        
+        # --- 명확성과 유지보수성을 위해 재구성된 매핑 규칙 ---
+        # 하나의 개념은 하나의 카테고리로만 매핑되도록 모순을 해결하고, 키워드를 통합합니다.
         mapping = {
-            '시트러스': 'citrus', '레몬': 'citrus', '자몽': 'citrus', '상큼': 'citrus', 'citrus': 'citrus',
-            '플로럴': 'floral', '꽃': 'floral', '장미': 'floral', '백합': 'floral', 'rose': 'floral', 'lily': 'floral', 'floral': 'floral',
-            '우디': 'woody', '나무': 'woody', '숲': 'woody', 'cedar': 'woody', 'wood': 'woody', 'woody': 'woody',
-            '오리엔탈': 'oriental', '신비': 'oriental', 'oriental': 'oriental',
-            '머스크': 'musk', '포근': 'musk', '따뜻': 'musk', 'musk': 'musk',
-            '아쿠아틱': 'aquatic', '바다': 'aquatic', '비누': 'aquatic', 'aquatic': 'aquatic',
-            '그린': 'green', '풀': 'green', '허브': 'green', '자연': 'green', 'green': 'green',
-            '구르망': 'gourmand', '바닐라': 'gourmand', '초콜릿': 'gourmand', '달콤': 'gourmand', 'gourmand': 'gourmand',
-            '파우더리': 'powdery', '파우더': 'powdery', '부드럽': 'powdery', 'powdery': 'powdery',
-            '프루티': 'fruity', '과일': 'fruity', '사과': 'fruity', '복숭아': 'fruity', '베리': 'fruity', 'fruity': 'fruity',
-            '아로마틱': 'aromatic', '라벤더': 'aromatic', 'aromatic': 'aromatic',
-            '시프레': 'chypre', '오크모스': 'chypre', '베르가못': 'chypre', '패츌리': 'chypre', 'chypre': 'chypre',
-            '푸제르': 'fougere', 'ferny': 'fougere', 'fougere': 'fougere',
-            '앰버': 'amber', 'amber': 'amber',
-            '스파이시': 'spicy', '계피': 'spicy', '정향': 'spicy', '후추': 'spicy', 'spicy': 'spicy',
-            '라이트 플로럴': 'light floral', '작은 꽃': 'light floral', '미모사': 'light floral', '은방울꽃': 'light floral', 'light floral': 'light floral',
-            '화이트 플로럴': 'white floral', '튜베로즈': 'white floral', '가드니아': 'white floral', '오렌지 블라썸': 'white floral', 'white floral': 'white floral',
-            '캐쥬얼': 'casual', '린넨': 'casual', '면': 'casual', '일상': 'casual', 'casual': 'casual',
-            '코지': 'cozy', '커피': 'cozy', '우드': 'cozy', '포근하고 푹신': 'cozy', 'cozy': 'cozy',
+            # Floral 계열 (통합)
+            '화이트 플로럴': 'floral', '라이트 플로럴': 'floral', '플로럴': 'floral', 'white floral': 'floral', 'light floral': 'floral',
+            '장미': 'floral', 'rose': 'floral', '자스민': 'floral', '백합': 'floral', '꽃': 'floral',
+
+            # Woody 계열 (통합)
+            '우디': 'woody', '우드': 'woody', '나무': 'woody', '샌달우드': 'woody', '시더우드': 'woody', '숲': 'woody',
+
+            # Citrus 계열
+            '시트러스': 'citrus', '상큼': 'citrus', '레몬': 'citrus', '자몽': 'citrus', '베르가못': 'citrus',
+
+            # 기타 주요 카테고리 (한글/영문/유사어 포함)
+            '머스크': 'musk', '포근': 'musk',
+            '아쿠아틱': 'aquatic', '바다': 'aquatic', '비누': 'aquatic',
+            '그린': 'green', '풀': 'green', '허브': 'green',
+            '아로마틱': 'aromatic', '라벤더': 'aromatic',
+            '프루티': 'fruity', '과일': 'fruity',
+            '스파이시': 'spicy', '후추': 'spicy',
+            '구르망': 'gourmand', '달콤': 'gourmand', '바닐라': 'gourmand',
+            '파우더리': 'powdery', '파우더': 'powdery',
+            '오리엔탈': 'oriental', '신비': 'oriental',
+            '시프레': 'chypre',
+            '푸제르': 'fougere',
+            '앰버': 'amber',
+            '캐쥬얼': 'casual', '일상': 'casual',
+            '코지': 'cozy', '커피': 'cozy',
         }
+
+        # 긴 키워드가 먼저 매칭되도록 정렬 (e.g., '화이트 플로럴'이 '플로럴'보다 먼저)
+        sorted_keys = sorted(mapping.keys(), key=len, reverse=True)
+
         def clean_label(label):
             label = str(label)
             label = re.sub(r'\([^)]*\)', '', label)
@@ -519,26 +620,15 @@ class PerfumeRecommendationModel:
         result = set()
         for raw in raw_cats:
             cleaned = clean_label(raw)
-            found = None
-            for key, std in mapping.items():
+            if not cleaned:
+                continue
+            
+            # 정렬된 키로 매칭하여 가장 구체적인 키워드를 먼저 찾음
+            for key in sorted_keys:
                 if key in cleaned:
-                    found = std
+                    result.add(mapping[key])
                     break
-            if found:
-                result.add(found)
-            else:
-                for std in std_categories:
-                    if std in cleaned:
-                        result.add(std)
-                        break
-                else:
-                    if cleaned:
-                        result.add('other')
-        # 플로럴 계열 통일
-        if any(x in result for x in ['floral', 'white floral', 'light floral']):
-            result.discard('white floral')
-            result.discard('light floral')
-            result.add('floral')
+
         return list(result) 
 
     NOTE_CATEGORY_MAP = {

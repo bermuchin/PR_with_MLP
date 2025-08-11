@@ -19,13 +19,12 @@ def main():
     # 모델 훈련
     model.train()
 
-    print("실제 저장 경로:", model.model_filepath)
+    print("실제 모델 저장 경로:", model.dl_model_filepath)
+    print("실제 파라미터 저장 경로:", model.dl_model_params_filepath)
     import os
-    print("파일 존재 여부:", os.path.exists(model.model_filepath))
+    print("모델 파일 존재 여부:", os.path.exists(model.dl_model_filepath))
     
     print("모델 훈련이 완료되었습니다!")
-    print(f"모델 파일이 저장되었습니다: {model.model_filepath}")
-
 
 if __name__ == "__main__":
     main() 
